@@ -1,0 +1,602 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>이미지 자동생성기</title>
+    <!-- React & ReactDOM -->
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <!-- Babel for JSX -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@300;400;500;700;900&display=swap');
+        body { font-family: 'Noto Sans KR', sans-serif; }
+        .scrollbar-hide::-webkit-scrollbar { display: none; }
+        .scrollbar-hide { -ms-overflow-style: none; scrollbar-width: none; }
+        
+        /* 모바일 친화적 터치 타겟 및 애니메이션 */
+        .active-scale:active { transform: scale(0.98); }
+        .transition-all { transition: all 0.3s ease; }
+    </style>
+</head>
+<body class="bg-slate-50">
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        // --- Lucide Icon Wrapper Component ---
+        const Icon = ({ name, size = 24, className = "", strokeWidth = 2, fill = "none" }) => {
+            useEffect(() => {
+                if (window.lucide) {
+                    window.lucide.createIcons();
+                }
+            }, [name]);
+
+            return <i data-lucide={name} className={className} style={{ width: size, height: size }}></i>;
+        };
+
+        // --- API Utilities ---
+        const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+        async function fetchWithRetry(url, options, retries = 5) {
+            for (let i = 0; i < retries; i++) {
+                try {
+                    const response = await fetch(url, options);
+                    const data = await response.json();
+                    if (response.ok) return data;
+                    if (response.status === 429) {
+                        await delay(Math.pow(2, i) * 1000);
+                        continue;
+                    }
+                    throw new Error(data.error?.message || `상태 코드: ${response.status}`);
+                } catch (error) {
+                    if (i === retries - 1) throw error;
+                    await delay(Math.pow(2, i) * 1000);
+                }
+            }
+        }
+
+        async function getAvailableModels(key) {
+            const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${key}`;
+            const data = await fetchWithRetry(url, { method: 'GET' });
+            return data.models || [];
+        }
+
+        async function analyzeScript(script, key, style, refImages, modelName, aspectRatio) {
+            const stylePrompts = {
+                realistic: "Cinematic, high-detail realistic photography, 8k resolution, professional lighting, photorealistic.",
+                cartoon: "Modern Korean webtoon style, vibrant colors, clean digital line art, high-quality manhwa aesthetic.",
+                stick: "Minimalist character design, high-quality vector style, expressive shapes, clean outlines."
+            };
+
+            const finalStylePrompt = stylePrompts[style] || style;
+            const ratioDesc = aspectRatio === '16:9' 
+                ? 'cinematic widescreen 16:9 horizontal layout. Ensure the subject and action fit within a landscape frame.' 
+                : 'vertical 9:16 portrait layout for mobile shorts. Ensure the subject is centered and action flows vertically within a portrait frame.';
+
+            const systemPrompt = `You are a professional storyboard artist for YouTube. 
+            Analyze the provided script and break it down into key scenes. 
+            The visual style for all scenes MUST be: ${finalStylePrompt}. 
+            ${refImages.length > 0 ? `Maintain strict visual consistency with the provided ${refImages.length} reference images.` : ""} 
+            
+            IMPORTANT: The images will be generated in ${aspectRatio} format. 
+            For each scene, provide: 
+            1. Scene Description (Brief) 
+            2. Image Generation Prompt (Extremely detailed, describing the scene specifically for ${ratioDesc}) 
+            Return the result in JSON format: { "scenes": [{ "id": 1, "description": "...", "prompt": "..." }] }`;
+
+            const fullModelName = modelName.startsWith('models/') ? modelName : `models/${modelName}`;
+            const url = `https://generativelanguage.googleapis.com/v1beta/${fullModelName}:generateContent?key=${key}`;
+            
+            const parts = [{ text: script }];
+            refImages.forEach((imgBase64) => {
+                const cleanBase64 = imgBase64.split(',')[1];
+                parts.push({ inlineData: { mimeType: "image/png", data: cleanBase64 } });
+            });
+
+            const payload = {
+                contents: [{ parts }],
+                systemInstruction: { parts: [{ text: systemPrompt }] },
+                generationConfig: { responseMimeType: "application/json", temperature: 0.7 }
+            };
+
+            const result = await fetchWithRetry(url, { method: 'POST', body: JSON.stringify(payload) });
+            const content = result.candidates?.[0]?.content?.parts?.[0]?.text;
+            if (!content) throw new Error("AI 분석 응답을 받지 못했습니다.");
+            return JSON.parse(content);
+        }
+
+        async function generateImage(prompt, key, aspectRatio) {
+            const url = `https://generativelanguage.googleapis.com/v1beta/models/imagen-4.0-generate-001:predict?key=${key}`;
+            
+            // 핵심 수정: parameters에 aspectRatio를 명시적으로 전달
+            const payload = {
+                instances: [{ prompt }],
+                parameters: { 
+                    sampleCount: 1,
+                    aspectRatio: aspectRatio // "16:9" 또는 "9:16"
+                }
+            };
+
+            const result = await fetchWithRetry(url, { method: 'POST', body: JSON.stringify(payload) });
+            if (!result.predictions?.[0]?.bytesBase64Encoded) throw new Error("이미지 생성에 실패했습니다.");
+            return `data:image/png;base64,${result.predictions[0].bytesBase64Encoded}`;
+        }
+
+        // --- Main App Component ---
+        const App = () => {
+            const [userApiKey, setUserApiKey] = useState('');
+            const [selectedModel, setSelectedModel] = useState('gemini-1.5-flash');
+            const [availableModels, setAvailableModels] = useState([]);
+            const [isCheckingModels, setIsCheckingModels] = useState(false);
+            const [imageStyle, setImageStyle] = useState('realistic'); 
+            const [customStyle, setCustomStyle] = useState('');
+            const [aspectRatio, setAspectRatio] = useState('16:9'); 
+            const [script, setScript] = useState('');
+            const [refImages, setRefImages] = useState([]); 
+            const [scenes, setScenes] = useState([]);
+            const [isLoading, setIsLoading] = useState(false);
+            const [isGeneratingAll, setIsGeneratingAll] = useState(false);
+            const [activeStep, setActiveStep] = useState(1); 
+            const [error, setError] = useState(null);
+            const [showResetModal, setShowResetModal] = useState(false);
+
+            const fileInputRef = useRef(null);
+
+            const handleCheckModels = async () => {
+                if (!userApiKey) return;
+                setIsCheckingModels(true);
+                setError(null);
+                try {
+                    const models = await getAvailableModels(userApiKey);
+                    const filtered = models.filter(m => m.supportedGenerationMethods.includes('generateContent'));
+                    setAvailableModels(filtered);
+                    if (filtered.length > 0) {
+                        const modelNames = filtered.map(m => m.name.replace('models/', ''));
+                        if (!modelNames.includes(selectedModel)) {
+                            setSelectedModel(modelNames[0]);
+                        }
+                    }
+                } catch (err) {
+                    setError(`모델 로드 실패: ${err.message}. API 키를 확인해주세요.`);
+                } finally {
+                    setIsCheckingModels(false);
+                }
+            };
+
+            const handleImageUpload = (e) => {
+                const files = Array.from(e.target.files);
+                files.slice(0, 5 - refImages.length).forEach(file => {
+                    const reader = new FileReader();
+                    reader.onloadend = () => setRefImages(prev => [...prev, reader.result]);
+                    reader.readAsDataURL(file);
+                });
+            };
+
+            const handleAnalyze = async () => {
+                if (!userApiKey) { setError("API Key가 필요합니다."); return; }
+                setIsLoading(true);
+                setError(null);
+                
+                const finalStyle = imageStyle === 'custom' ? customStyle : imageStyle;
+                if (imageStyle === 'custom' && !customStyle.trim()) {
+                    setError("비주얼 테마 내용을 입력하거나 프리셋을 선택해주세요.");
+                    setIsLoading(false);
+                    return;
+                }
+
+                try {
+                    const data = await analyzeScript(script, userApiKey, finalStyle, refImages, selectedModel, aspectRatio);
+                    setScenes(data.scenes.map(s => ({ ...s, imageUrl: null, isGenerating: false })));
+                    setActiveStep(2);
+                } catch (err) {
+                    setError(`대본 분석 오류: ${err.message}`);
+                } finally {
+                    setIsLoading(false);
+                }
+            };
+
+            const handleGenerateImage = async (sceneId) => {
+                const idx = scenes.findIndex(s => s.id === sceneId);
+                if (scenes[idx].imageUrl) return;
+                const newScenes = [...scenes];
+                newScenes[idx].isGenerating = true;
+                setScenes(newScenes);
+                try {
+                    // 핵심 수정: 현재 선택된 aspectRatio를 API 함수에 전달
+                    const url = await generateImage(newScenes[idx].prompt, userApiKey, aspectRatio);
+                    const updated = [...scenes];
+                    updated[idx].imageUrl = url;
+                    updated[idx].isGenerating = false;
+                    setScenes(updated);
+                } catch (err) {
+                    const updated = [...scenes];
+                    updated[idx].isGenerating = false;
+                    setScenes(updated);
+                    throw new Error(`장면 ${sceneId} 생성 실패: ${err.message}`);
+                }
+            };
+
+            const handleGenerateAll = async () => {
+                if (isGeneratingAll) return;
+                setIsGeneratingAll(true);
+                setError(null);
+                const pendingScenes = scenes.filter(s => !s.imageUrl);
+                for (const scene of pendingScenes) {
+                    try {
+                        await handleGenerateImage(scene.id);
+                        await delay(1000); // 속도 제한 준수
+                    } catch (err) {
+                        setError(err.message);
+                        break; 
+                    }
+                }
+                setIsGeneratingAll(false);
+            };
+
+            const handleDownloadAll = () => {
+                const generatedScenes = scenes.filter(s => s.imageUrl);
+                if (generatedScenes.length === 0) {
+                    setError("다운로드할 이미지가 없습니다.");
+                    return;
+                }
+                generatedScenes.forEach((scene, index) => {
+                    setTimeout(() => {
+                        const link = document.createElement('a');
+                        link.href = scene.imageUrl;
+                        link.download = `scene_${scene.id}.png`;
+                        document.body.appendChild(link);
+                        link.click();
+                        document.body.removeChild(link);
+                    }, index * 400); 
+                });
+            };
+
+            const handleDownloadSingle = (url, id) => {
+                const link = document.createElement('a');
+                link.href = url;
+                link.download = `scene_${id}.png`;
+                document.body.appendChild(link);
+                link.click();
+                document.body.removeChild(link);
+            };
+
+            const performReset = () => {
+                setScenes([]);
+                setScript('');
+                setRefImages([]);
+                setImageStyle('realistic');
+                setCustomStyle('');
+                setAspectRatio('16:9');
+                setError(null);
+                setIsLoading(false);
+                setIsGeneratingAll(false);
+                setActiveStep(1);
+                setShowResetModal(false);
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+            };
+
+            return (
+                <div className="min-h-screen bg-slate-50 text-slate-900 p-4 md:p-8 selection:bg-red-50">
+                    <div className="max-w-6xl mx-auto">
+                        {/* Header */}
+                        <header className="flex flex-col md:flex-row items-center justify-between mb-10 gap-6">
+                            <div className="flex items-center gap-4">
+                                <div className="bg-gradient-to-br from-red-600 to-red-700 p-3 rounded-2xl text-white shadow-xl shadow-red-200">
+                                    <Icon name="youtube" size={32} />
+                                </div>
+                                <div>
+                                    <h1 className="text-3xl font-black text-slate-900 tracking-tight">이미지 자동생성기</h1>
+                                    <p className="text-xs text-slate-500 font-bold tracking-widest uppercase">YouTube Storyboard Master</p>
+                                </div>
+                            </div>
+                            
+                            <div className="flex flex-col gap-2 w-full md:w-auto">
+                                <div className="flex items-center gap-3 bg-white p-2.5 px-5 rounded-2xl border border-slate-200 shadow-sm ring-1 ring-black/5">
+                                    <Icon name="key" size={18} className="text-slate-400" />
+                                    <input 
+                                        type="password" 
+                                        placeholder="Gemini API Key"
+                                        value={userApiKey}
+                                        onChange={(e) => setUserApiKey(e.target.value)}
+                                        onBlur={handleCheckModels}
+                                        className="text-sm outline-none w-32 md:w-56 text-slate-700 font-medium"
+                                    />
+                                    <button onClick={handleCheckModels} className="p-1.5 hover:bg-slate-100 rounded-lg text-slate-500 transition-colors">
+                                        <Icon name="search" size={18} className={isCheckingModels ? "animate-spin" : ""} />
+                                    </button>
+                                    <div className="h-5 w-px bg-slate-200 mx-1" />
+                                    <div className="flex gap-2">
+                                        {[1, 2].map((step) => (
+                                            <div key={step} className={`w-8 h-2 rounded-full transition-all duration-500 ${activeStep >= step ? 'bg-red-600 w-12' : 'bg-slate-200'}`} />
+                                        ))}
+                                    </div>
+                                </div>
+                                {availableModels.length > 0 && activeStep === 1 && (
+                                    <div className="flex items-center gap-2 justify-end px-2">
+                                        <span className="text-[10px] font-black text-slate-400 uppercase tracking-wider">Model:</span>
+                                        <select 
+                                            value={selectedModel}
+                                            onChange={(e) => setSelectedModel(e.target.value)}
+                                            className="text-[10px] bg-white border border-slate-200 rounded-lg px-2 py-1 font-bold text-red-600 outline-none cursor-pointer"
+                                        >
+                                            {availableModels.map(m => (
+                                                <option key={m.name} value={m.name.replace('models/', '')}>{m.displayName}</option>
+                                            ))}
+                                        </select>
+                                    </div>
+                                )}
+                            </div>
+                        </header>
+
+                        {error && (
+                            <div className="bg-white border-l-4 border-red-500 text-red-700 px-6 py-5 rounded-2xl shadow-xl flex items-start gap-4 mb-10 animate-in slide-in-from-top-4">
+                                <Icon name="alert-circle" size={24} className="shrink-0 mt-0.5" />
+                                <div className="flex-1">
+                                    <p className="text-sm font-black mb-1">시스템 알림</p>
+                                    <p className="text-xs font-medium opacity-80 leading-relaxed">{error}</p>
+                                </div>
+                                <button onClick={() => setError(null)} className="text-slate-400 hover:text-slate-900 transition-colors"><Icon name="x" size={20} /></button>
+                            </div>
+                        )}
+
+                        {activeStep === 1 && (
+                            <div className="grid grid-cols-1 lg:grid-cols-3 gap-10">
+                                <div className="lg:col-span-2 space-y-6">
+                                    <div className="bg-white rounded-[2.5rem] shadow-sm border border-slate-200 p-8 md:p-10 ring-1 ring-black/5">
+                                        <div className="flex items-center gap-3 mb-8">
+                                            <div className="w-10 h-10 bg-red-50 rounded-xl flex items-center justify-center text-red-600">
+                                                <Icon name="send" size={22} />
+                                            </div>
+                                            <h2 className="text-2xl font-black text-slate-800 tracking-tight text-center md:text-left">유튜브 대본 분석</h2>
+                                        </div>
+                                        <textarea
+                                            className="w-full h-96 p-8 rounded-3xl border border-slate-100 bg-slate-50/50 focus:bg-white focus:ring-4 focus:ring-red-500/5 focus:border-red-500 outline-none transition-all resize-none mb-8 text-slate-700 text-lg font-medium shadow-inner"
+                                            placeholder="분석할 유튜브 대본을 입력하세요..."
+                                            value={script}
+                                            onChange={(e) => setScript(e.target.value)}
+                                        />
+                                        <button
+                                            onClick={handleAnalyze}
+                                            disabled={isLoading || !script.trim()}
+                                            className="w-full bg-slate-900 hover:bg-black text-white font-black py-6 rounded-3xl flex items-center justify-center gap-4 transition-all shadow-2xl active-scale active:scale-[0.98] disabled:bg-slate-300 disabled:shadow-none"
+                                        >
+                                            {isLoading ? <Icon name="loader-2" className="animate-spin" size={24} /> : "스토리보드 구성하기"}
+                                        </button>
+                                    </div>
+                                </div>
+
+                                <div className="space-y-8 h-fit">
+                                    {/* 화면 비율 선택 메뉴 */}
+                                    <div className="bg-white rounded-[2.5rem] border border-slate-200 p-8 shadow-sm ring-1 ring-black/5">
+                                        <h3 className="text-sm font-black mb-6 text-slate-400 uppercase tracking-widest flex items-center gap-2">
+                                            <Icon name="monitor" size={18} /> 화면 비율 (규격 적용)
+                                        </h3>
+                                        <div className="grid grid-cols-2 gap-3">
+                                            {[
+                                                { id: '16:9', label: '롱폼 (16:9)', icon: 'monitor' },
+                                                { id: '9:16', label: '쇼츠 (9:16)', icon: 'smartphone' }
+                                            ].map(r => (
+                                                <button 
+                                                    key={r.id} 
+                                                    onClick={() => setAspectRatio(r.id)} 
+                                                    className={`p-4 rounded-2xl border-2 flex flex-col items-center gap-2 transition-all ${aspectRatio === r.id ? 'border-red-600 bg-red-50 shadow-md shadow-red-100' : 'border-slate-50 bg-slate-50 text-slate-500 hover:border-slate-200'}`}
+                                                >
+                                                    <Icon name={r.icon} size={20} className={aspectRatio === r.id ? 'text-red-600' : 'text-slate-400'} />
+                                                    <p className={`text-[10px] font-black ${aspectRatio === r.id ? 'text-red-700' : 'text-slate-700'}`}>{r.label}</p>
+                                                </button>
+                                            ))}
+                                        </div>
+                                    </div>
+
+                                    <div className="bg-white rounded-[2.5rem] border border-slate-200 p-8 shadow-sm ring-1 ring-black/5">
+                                        <h3 className="text-sm font-black mb-6 text-slate-400 uppercase tracking-widest flex items-center gap-2">
+                                            <Icon name="palette" size={18} /> 비주얼 테마
+                                        </h3>
+                                        <div className="flex flex-col gap-3">
+                                            <div className="grid grid-cols-1 gap-2">
+                                                {[
+                                                    { id: 'realistic', label: '현실적인 (Realistic)' },
+                                                    { id: 'cartoon', label: '한국카툰 (Manhwa)' },
+                                                    { id: 'stick', label: '봉캐릭터 (Simple)' }
+                                                ].map(s => (
+                                                    <button 
+                                                        key={s.id} 
+                                                        onClick={() => {
+                                                            setImageStyle(s.id);
+                                                            setCustomStyle(''); 
+                                                        }} 
+                                                        className={`p-4 rounded-2xl border-2 text-left transition-all ${imageStyle === s.id ? 'border-red-600 bg-red-50 shadow-md shadow-red-100' : 'border-slate-50 bg-slate-50 text-slate-500 hover:border-slate-200'}`}
+                                                    >
+                                                        <p className={`text-xs font-black ${imageStyle === s.id ? 'text-red-700' : 'text-slate-700'}`}>{s.label}</p>
+                                                    </button>
+                                                ))}
+                                            </div>
+                                            
+                                            <div className="mt-2">
+                                                <p className="text-[10px] font-black text-slate-400 uppercase mb-2 ml-1">직접 입력 (프롬프트 반영)</p>
+                                                <div className="relative">
+                                                    <textarea
+                                                        placeholder="예: 픽사 스타일 애니메이션, 유화 느낌, 사이버펑크..."
+                                                        value={customStyle}
+                                                        onChange={(e) => {
+                                                            setCustomStyle(e.target.value);
+                                                            setImageStyle('custom'); 
+                                                        }}
+                                                        className={`w-full p-4 rounded-2xl border-2 text-xs font-bold transition-all outline-none resize-none h-24 ${imageStyle === 'custom' ? 'border-red-600 bg-red-50 shadow-md' : 'border-slate-50 bg-slate-50 text-slate-500 hover:border-slate-200 focus:border-slate-300'}`}
+                                                    />
+                                                    {imageStyle === 'custom' && (
+                                                        <div className="absolute top-3 right-3 text-red-600">
+                                                            <Icon name="check" size={16} />
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    <div className="bg-white rounded-[2.5rem] border border-slate-200 p-8 shadow-sm ring-1 ring-black/5">
+                                        <h3 className="text-sm font-black mb-6 text-slate-400 uppercase tracking-widest flex items-center gap-2">
+                                            <Icon name="image" size={18} /> 스타일 레퍼런스
+                                        </h3>
+                                        <div className="grid grid-cols-3 gap-3 mb-4">
+                                            {refImages.map((img, idx) => (
+                                                <div key={idx} className="relative aspect-square rounded-2xl overflow-hidden group shadow-md ring-2 ring-white">
+                                                    <img src={img} className="w-full h-full object-cover" />
+                                                    <button onClick={() => setRefImages(prev => prev.filter((_, i) => i !== idx))} className="absolute top-1.5 right-1.5 p-1.5 bg-black/60 text-white rounded-full opacity-0 group-hover:opacity-100 transition-opacity backdrop-blur-sm"><Icon name="x" size={12} /></button>
+                                                </div>
+                                            ))}
+                                            {refImages.length < 5 && (
+                                                <button onClick={() => fileInputRef.current?.click()} className="aspect-square rounded-2xl border-2 border-dashed border-slate-200 bg-slate-50 flex items-center justify-center text-slate-300 hover:border-red-400 hover:text-red-400 transition-all hover:bg-red-50/30">
+                                                    <Icon name="plus" size={24} />
+                                                </button>
+                                            )}
+                                        </div>
+                                        <input type="file" ref={fileInputRef} onChange={handleImageUpload} className="hidden" accept="image/*" multiple />
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+
+                        {activeStep === 2 && (
+                            <div className="space-y-10 animate-in fade-in duration-700 pb-20">
+                                <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-6 sticky top-4 z-20 bg-slate-50/80 backdrop-blur-md py-4 px-2 -mx-2 rounded-2xl">
+                                    <div>
+                                        <h2 className="text-3xl font-black text-slate-900 tracking-tight">생성된 스토리보드</h2>
+                                        <p className="text-sm text-slate-400 font-bold mt-1 uppercase tracking-wider">
+                                            {scenes.length} Scenes • {aspectRatio} 비율 적용됨
+                                        </p>
+                                    </div>
+                                    <div className="flex gap-3 w-full md:w-auto">
+                                        <button 
+                                            onClick={handleGenerateAll}
+                                            disabled={isGeneratingAll || scenes.every(s => s.imageUrl)}
+                                            className="flex-1 md:flex-none bg-slate-900 text-white px-8 py-4 rounded-2xl font-black flex items-center justify-center gap-3 shadow-xl hover:bg-black disabled:opacity-30 transition-all active-scale active:scale-95"
+                                        >
+                                            {isGeneratingAll ? <Icon name="loader-2" className="animate-spin" size={20} /> : <Icon name="play-circle" size={20} />}
+                                            전체 이미지 생성
+                                        </button>
+                                        <button 
+                                            onClick={handleDownloadAll}
+                                            disabled={scenes.every(s => !s.imageUrl)}
+                                            className="flex-1 md:flex-none bg-red-600 text-white px-8 py-4 rounded-2xl font-black flex items-center justify-center gap-3 shadow-xl hover:bg-red-700 disabled:opacity-30 transition-all active-scale active:scale-95"
+                                        >
+                                            <Icon name="download-cloud" size={20} />
+                                            전체 다운로드
+                                        </button>
+                                    </div>
+                                </div>
+
+                                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-10 items-start">
+                                    {scenes.map((scene) => (
+                                        <div key={scene.id} className="bg-white rounded-[3rem] border border-slate-200 overflow-hidden shadow-sm hover:shadow-2xl transition-all duration-700 group flex flex-col ring-1 ring-black/5 h-full">
+                                            <div className={`${aspectRatio === '16:9' ? 'aspect-video' : 'aspect-[9/16] max-h-[600px]'} bg-slate-100 relative overflow-hidden shadow-inner`}>
+                                                {scene.imageUrl ? (
+                                                    <>
+                                                        <img src={scene.imageUrl} className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-1000" />
+                                                        <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-5 backdrop-blur-[2px]">
+                                                            <button 
+                                                                onClick={() => handleDownloadSingle(scene.imageUrl, scene.id)} 
+                                                                className="p-5 bg-white text-slate-800 rounded-3xl shadow-xl hover:scale-110 active:scale-90 transition-all"
+                                                            >
+                                                                <Icon name="download" size={32} />
+                                                            </button>
+                                                        </div>
+                                                    </>
+                                                ) : (
+                                                    <div className="w-full h-full flex flex-col items-center justify-center p-8 text-center bg-slate-50/50">
+                                                        {scene.isGenerating ? (
+                                                            <div className="flex flex-col items-center gap-4">
+                                                                <Icon name="loader-2" className="animate-spin text-red-600" size={48} />
+                                                                <span className="text-[10px] font-black uppercase text-slate-400 tracking-[0.3em]">AI 렌더링 중...</span>
+                                                            </div>
+                                                        ) : (
+                                                            <button 
+                                                                onClick={() => handleGenerateImage(scene.id)} 
+                                                                className="px-8 py-4 bg-white border border-slate-200 rounded-[2rem] font-black text-sm shadow-md hover:border-red-400 hover:text-red-600 transition-all active:scale-95 ring-1 ring-black/5"
+                                                            >
+                                                                장면 생성하기
+                                                            </button>
+                                                        )}
+                                                    </div>
+                                                )}
+                                            </div>
+                                            <div className="p-8 flex-1 flex flex-col">
+                                                <div className="flex items-center gap-3 mb-4">
+                                                    <span className="text-[10px] font-black bg-red-100 text-red-600 px-3 py-1 rounded-full uppercase tracking-tighter shadow-sm shadow-red-50">Scene {scene.id}</span>
+                                                </div>
+                                                <p className="text-sm font-bold text-slate-800 line-clamp-3 mb-8 leading-relaxed flex-1">{scene.description}</p>
+                                                {scene.imageUrl && (
+                                                    <div className="flex items-center justify-between border-t border-slate-100 pt-6">
+                                                        <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-2">
+                                                            <Icon name="check-circle-2" size={14} className="text-green-500" /> 렌더링 완료
+                                                        </span>
+                                                        <button 
+                                                            onClick={() => handleDownloadSingle(scene.imageUrl, scene.id)} 
+                                                            className="text-slate-400 hover:text-slate-900 transition-colors p-2 hover:scale-110 active:scale-95 transition-transform"
+                                                        >
+                                                            <Icon name="download" size={22} />
+                                                        </button>
+                                                    </div>
+                                                )}
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+
+                                <div className="flex flex-col items-center justify-center pt-24">
+                                    <button 
+                                        onClick={() => setShowResetModal(true)} 
+                                        className="flex items-center gap-3 text-slate-400 font-black text-xs hover:text-red-600 transition-all uppercase tracking-[0.4em] group active-scale active:scale-95 py-4 px-8 rounded-2xl hover:bg-red-50"
+                                    >
+                                        <Icon name="trash-2" size={18} className="group-hover:rotate-12 transition-transform" />
+                                        Reset & New Project
+                                    </button>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+
+                    {/* 커스텀 리셋 모달 UI */}
+                    {showResetModal && (
+                        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-300">
+                            <div className="bg-white rounded-[2.5rem] p-8 max-w-sm w-full shadow-2xl border border-slate-100 animate-in zoom-in-95 duration-300">
+                                <div className="w-16 h-16 bg-red-50 text-red-600 rounded-3xl flex items-center justify-center mb-6 mx-auto">
+                                    <Icon name="alert-triangle" size={32} />
+                                </div>
+                                <h3 className="text-xl font-black text-slate-900 text-center mb-2 tracking-tight">프로젝트 초기화</h3>
+                                <p className="text-sm text-slate-500 text-center mb-8 leading-relaxed font-medium">
+                                    현재 작성 중인 대본과 생성된 모든 이미지가 완전히 삭제됩니다. 계속하시겠습니까?
+                                </p>
+                                <div className="flex gap-3">
+                                    <button 
+                                        onClick={() => setShowResetModal(false)}
+                                        className="flex-1 py-4 px-6 bg-slate-100 text-slate-700 font-black rounded-2xl hover:bg-slate-200 transition-all text-sm uppercase tracking-wider"
+                                    >
+                                        취소
+                                    </button>
+                                    <button 
+                                        onClick={performReset}
+                                        className="flex-1 py-4 px-6 bg-red-600 text-white font-black rounded-2xl hover:bg-red-700 shadow-xl shadow-red-200 transition-all text-sm uppercase tracking-wider"
+                                    >
+                                        확인
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
